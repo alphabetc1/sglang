@@ -539,8 +539,7 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
 
         store = self._make_v2_store()
         store._supports_batch_remove = True
-        freed = {f"page0__{PoolName.DEEPSEEK_V4_C4}"}
-        store.client.batch_remove.side_effect = lambda keys: int(keys[0] in freed)
+        store.client.batch_remove.return_value = [True, False]
 
         codes = store.batch_remove_pool_keys(
             PoolName.DEEPSEEK_V4_C4, ["page0", "page1"]
@@ -548,10 +547,13 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
 
         # A kept object (leased, pinned or moving) reports "leased" for a retry.
         self.assertEqual(codes, [0, -706])
-        self.assertEqual(
-            [call.args[0] for call in store.client.batch_remove.call_args_list],
-            [[f"page{i}__{PoolName.DEEPSEEK_V4_C4}"] for i in range(2)],
+        store.client.batch_remove.assert_called_once_with(
+            [f"page{i}__{PoolName.DEEPSEEK_V4_C4}" for i in range(2)]
         )
+
+        store.client.batch_remove.return_value = [True]
+        with self.assertRaises(RuntimeError):
+            store.batch_remove_pool_keys(PoolName.DEEPSEEK_V4_C4, ["page0", "page1"])
 
     def test_batch_remove_pool_keys_unsupported(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName
