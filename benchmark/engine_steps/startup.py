@@ -159,6 +159,9 @@ def compare(argv):
         raise ValueError("Expected disk baselines and confirmed IPC client loads")
     baseline_median = statistics.median(r["ready_seconds"] for r in baseline)
     client_median = statistics.median(r["ready_seconds"] for r in clients)
+    requests = baseline[-1]["validation_requests"]
+    if any(r["validation_requests"] != requests for r in baseline + clients):
+        raise ValueError("Validation workloads differ")
     reference = baseline[-1]["validation"]
     validation = []
     for run in clients:
@@ -173,12 +176,14 @@ def compare(argv):
                 {
                     "text_equal": expected["text"] == actual["text"],
                     "token_ids_equal": same_tokens,
-                    "max_logprob_abs_diff": max(
-                        (abs(a[0] - b[0]) for a, b in zip(ref_probs, act_probs)),
-                        default=0,
-                    )
-                    if same_tokens
-                    else None,
+                    "max_logprob_abs_diff": (
+                        max(
+                            (abs(a[0] - b[0]) for a, b in zip(ref_probs, act_probs)),
+                            default=0,
+                        )
+                        if same_tokens
+                        else None
+                    ),
                 }
             )
     report = {
@@ -190,11 +195,37 @@ def compare(argv):
         "client_weight_load_seconds": [r["weight_load_seconds"] for r in clients],
         "validation": validation,
         "input_files": vars(args),
+        "comparison_argv": sys.argv,
+        "comparison_script_sha256": hashlib.sha256(
+            Path(__file__).read_bytes()
+        ).hexdigest(),
     }
+    report["weight_load_by_model"] = {}
+    for model_type in baseline[-1]["weight_load_seconds"]:
+        disk = statistics.median(
+            max(r["weight_load_seconds"][model_type]) for r in baseline
+        )
+        ipc = statistics.median(
+            max(r["weight_load_seconds"][model_type]) for r in clients
+        )
+        report["weight_load_by_model"][model_type] = {
+            "baseline_median_max_rank_seconds": disk,
+            "client_median_max_rank_seconds": ipc,
+            "speedup": disk / ipc,
+        }
     if args.daemon:
         daemon = json.loads(Path(args.daemon).read_text())
         if not daemon["success"]:
             raise ValueError("Daemon startup failed")
         report["daemon_ready_seconds"] = daemon["ready_seconds"]
+        first_launch = daemon["ready_seconds"] + client_median
+        report["first_launch_phase_sum_estimate"] = {
+            "seconds": first_launch,
+            "speedup_vs_baseline": baseline_median / first_launch,
+            "note": (
+                "Sum of separately measured daemon and client phases; "
+                "not a contiguous cold-boot measurement."
+            ),
+        }
     Path(args.out).write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
