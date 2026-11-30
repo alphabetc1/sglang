@@ -880,4 +880,13 @@ def run_benchmark(args, tp):
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["startup-compare"]:
+        from startup import compare
+
+        compare(sys.argv[2:])
+    elif sys.argv[1:2] == ["startup"]:
+        from startup import main as startup_main
+
+        startup_main(sys.argv[2:])
+    else:
+        main()
