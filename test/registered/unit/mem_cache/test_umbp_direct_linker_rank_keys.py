@@ -1,6 +1,8 @@
 """Unit tests for the UMBP direct linker's rank-replicated key handling."""
 
+import threading
 import unittest
+from collections import Counter
 from queue import Queue
 from types import SimpleNamespace
 from unittest import mock
@@ -140,6 +142,116 @@ class TestEveryRankWrites(CustomTestCase):
         self.assertEqual(linker._offload_queue.qsize(), 0)
 
 
+class TestSupersededMambaStates(CustomTestCase):
+    """An offload carrying a newer Mamba state removes the states it supersedes,
+    and only once it persists."""
+
+    def _linker(self, run_offload=True):
+        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
+        linker._offload_results = Queue()
+        linker._offload_queue = Queue()
+        linker._gc_frozen = True
+        linker._run_offload = lambda _tasks: run_offload
+        linker.mamba_remover = mock.MagicMock()
+        linker.storage = object()
+        return linker
+
+    def _offload(self, linker, names, superseded):
+        transfers = [SimpleNamespace(name=name) for name in names]
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda _transfers, allow_partial: transfers
+        )
+        fake_device = SimpleNamespace(
+            Event=lambda: SimpleNamespace(record=lambda: None)
+        )
+        with mock.patch.object(unified_cache_linker, "device_module", fake_device):
+            self.assertTrue(linker.offload(["t"], superseded_mamba_keys=superseded))
+        return linker._offload_queue.get_nowait()
+
+    def test_only_a_stored_state_supersedes(self):
+        linker = self._linker()
+        task = self._offload(linker, [PoolName.KV, PoolName.MAMBA], ["old"])
+        self.assertEqual(task[2], ["old"])
+        task = self._offload(linker, [PoolName.KV], ["old"])
+        self.assertIsNone(task[2])
+
+    def test_removes_after_the_batch_persists(self):
+        linker = self._linker()
+        linker._offload_batch([([], None, ["old"]), ([], None, None)])
+        # The linker is the remover's storage, so it can defer what loads read.
+        linker.mamba_remover.submit.assert_called_once_with(linker, ["old"])
+        self.assertEqual(linker._offload_results.qsize(), 2)
+
+    def test_failed_batch_removes_nothing(self):
+        linker = self._linker(run_offload=False)
+        linker._offload_batch([([], None, ["old"])])
+        linker.mamba_remover.submit.assert_not_called()
+
+
+class TestRemovalDefersWhatLoadsRead(CustomTestCase):
+    """A touch is not a lease, so a state a queued or running load will read is
+    deferred as leased instead of removed under the load."""
+
+    def _linker(self):
+        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
+        linker._pending = {}
+        linker._reading = Counter()
+        linker._reading_lock = threading.Lock()
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers, **_: list(transfers)
+        )
+        linker.storage = mock.MagicMock()
+        # Two objects per page key, as for a Mamba state's components.
+        linker.storage.batch_remove_pool_keys.side_effect = lambda _pool, keys: [
+            0 for _ in keys for _ in range(2)
+        ]
+        return linker
+
+    def _queue(self, linker, rid, mamba_keys):
+        transfers = [
+            SimpleNamespace(name=PoolName.KV, keys=["kv"]),
+            SimpleNamespace(name=PoolName.MAMBA, keys=list(mamba_keys)),
+        ]
+        self.assertTrue(linker.load(rid, transfers))
+
+    def test_a_queued_load_defers_its_state(self):
+        linker = self._linker()
+        self._queue(linker, "r", ["s1"])
+        codes = linker.batch_remove_pool_keys(PoolName.MAMBA, ["s1", "s2"])
+        self.assertEqual(codes, [-706, -706, 0, 0])
+        linker.storage.batch_remove_pool_keys.assert_called_once_with(
+            PoolName.MAMBA, ["s2"]
+        )
+
+        # Once the load is cancelled the state is removed.
+        self.assertTrue(linker.cancel_queued_load("r"))
+        self.assertEqual(linker.batch_remove_pool_keys(PoolName.MAMBA, ["s1"]), [0, 0])
+
+    def test_a_running_load_defers_its_state_until_it_finishes(self):
+        linker = self._linker()
+        self._queue(linker, "a", ["s1"])
+        self._queue(linker, "b", ["s1"])
+        linker._gc_frozen = True
+        linker._build_load_plans = lambda _transfers: []
+        linker.record_transfer_ready = lambda: None
+        linker.layer_done_counter = mock.MagicMock()
+        linker._stats = {"load": 0}
+        linker._load_queue = Queue()
+        linker.start_layer_wise_loading()
+        self.assertEqual(linker.batch_remove_pool_keys(PoolName.MAMBA, ["s1"]), [-706])
+
+        linker._run_layer_wise_batch = mock.MagicMock()
+        linker._load_queue.put(None)
+        linker._load_thread_func()
+        self.assertEqual(linker.batch_remove_pool_keys(PoolName.MAMBA, ["s1"]), [0, 0])
+
+    def test_unsupported_store_stays_unsupported(self):
+        linker = self._linker()
+        linker.storage.batch_remove_pool_keys.side_effect = None
+        linker.storage.batch_remove_pool_keys.return_value = None
+        self.assertIsNone(linker.batch_remove_pool_keys(PoolName.MAMBA, ["s1"]))
+
+
 class TestLoadReadyEvents(CustomTestCase):
     def test_load_thread_waits_on_every_event(self):
         linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
@@ -149,7 +261,9 @@ class TestLoadReadyEvents(CustomTestCase):
             order.indices_ready, order.forward_done
         )
         linker._gc_frozen = True
-        linker._pending = {"rid": ["transfer"]}
+        linker._pending = {"rid": [SimpleNamespace(name=PoolName.KV, keys=["k"])]}
+        linker._reading = Counter()
+        linker._reading_lock = threading.Lock()
         linker._build_load_plans = lambda _transfers: []
         linker.layer_done_counter = mock.MagicMock()
         linker.layer_done_counter.update_producer.return_value = 3

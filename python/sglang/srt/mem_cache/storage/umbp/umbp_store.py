@@ -923,6 +923,12 @@ class UMBPStore(HiCacheStorage):
         self._registered_regions: set = set()
 
         self.client = UMBPClient(cfg)
+        # mori without ROCm/mori#1039 has no batch_remove, and a master-led pool
+        # keeps object placement in the master's index, which a client cannot
+        # remove from.
+        self._supports_batch_remove = (
+            hasattr(self.client, "batch_remove") and not master_address
+        )
         if mem_pool_host is not None:
             self.register_mem_pool_host(mem_pool_host)
 
@@ -1462,6 +1468,19 @@ class UMBPStore(HiCacheStorage):
             final_pages = min(final_pages, boundary)
 
         return PoolTransferResult(final_pages, hit_count)
+
+    def batch_remove_pool_keys(
+        self, pool_name: PoolName, page_keys: List[str]
+    ) -> Optional[List[int]]:
+        # Best effort: mori leaves a copy under a read lease or pin, or moving
+        # between tiers, to eviction and only counts what it freed, so every
+        # object reports removed and none is retried.
+        if not self._supports_batch_remove:
+            return None
+        transfer = PoolTransfer(name=pool_name, keys=list(page_keys))
+        object_keys, _ = self._get_hybrid_page_component_keys(list(page_keys), transfer)
+        self.client.batch_remove(object_keys)
+        return [0] * len(object_keys)
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool) -> dict:
         """Unified per-pool zero-copy I/O. Returns {pool_name: per-page bools}."""

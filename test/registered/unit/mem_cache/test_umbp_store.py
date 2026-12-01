@@ -534,6 +534,31 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
 
         self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [False, False])
 
+    def test_batch_remove_pool_keys_is_one_best_effort_call(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        store = self._make_v2_store()
+        store._supports_batch_remove = True
+        # mori freed one of the two; the other stays for eviction.
+        store.client.batch_remove.return_value = 1
+
+        codes = store.batch_remove_pool_keys(
+            PoolName.DEEPSEEK_V4_C4, ["page0", "page1"]
+        )
+
+        self.assertEqual(codes, [0, 0])
+        store.client.batch_remove.assert_called_once_with(
+            [f"page{i}__{PoolName.DEEPSEEK_V4_C4}" for i in range(2)]
+        )
+
+    def test_batch_remove_pool_keys_unsupported(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        store = self._make_v2_store()
+        store._supports_batch_remove = False
+        self.assertIsNone(store.batch_remove_pool_keys(PoolName.DEEPSEEK_V4_C4, ["p"]))
+        store.client.batch_remove.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

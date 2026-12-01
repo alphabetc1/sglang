@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable
@@ -20,6 +20,9 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
+)
+from sglang.srt.mem_cache.unified_cache.mamba_storage_retention import (
+    MambaStateRemover,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -92,7 +95,17 @@ class _PoolRangePlan:
 
 
 # One queued offload: the pools it resolved to, and the events gating the read.
-_OffloadTask = tuple[list[PoolTransfer], TransferReady]
+# The superseded Mamba state keys an offload removes once it persists, if any.
+_OffloadTask = tuple[list[PoolTransfer], TransferReady, list[str] | None]
+
+
+def _mamba_keys(transfers: list[PoolTransfer]) -> list[str]:
+    return [
+        key
+        for transfer in transfers
+        if transfer.name == PoolName.MAMBA
+        for key in transfer.keys
+    ]
 
 
 def _offload_task_pages(expanded: list[PoolTransfer]) -> int:
@@ -132,6 +145,8 @@ def _materialize_cpu_indices(indices: torch.Tensor) -> torch.Tensor:
 
 
 class UMBPDirectLinker(UnifiedCacheLinker):
+    removes_superseded_states = True
+
     def __init__(
         self,
         server_args,
@@ -340,12 +355,18 @@ class UMBPDirectLinker(UnifiedCacheLinker):
 
         self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
         self._pending: dict[str, list[PoolTransfer]] = {}
+        # Mamba page keys a queued or running load will read, which the remover
+        # defers: a touch is not a lease (ROCm/mori#1110), so a removal between
+        # a load's touch and its read would fail the load.
+        self._reading: Counter[str] = Counter()
+        self._reading_lock = threading.Lock()
         self._gc_frozen = False
-        self._load_queue: Queue[tuple[int, list[_PoolRangePlan], object] | None] = (
-            Queue()
-        )
+        self._load_queue: Queue[
+            tuple[int, list[_PoolRangePlan], object, list[str]] | None
+        ] = Queue()
         self._offload_queue: Queue[tuple[list[PoolTransfer], object] | None] = Queue()
         self._offload_results: Queue[bool] = Queue()
+        self.mamba_remover: MambaStateRemover | None = None
         self._stats = {
             "lookup": 0,
             "load": 0,
@@ -492,10 +513,48 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         if rid in self._pending:
             raise RuntimeError(f"UMBP load for rid={rid} is already queued.")
         self._pending[rid] = expanded
+        with self._reading_lock:
+            self._reading.update(_mamba_keys(expanded))
         return True
 
     def cancel_queued_load(self, rid: str) -> bool:
-        return self._pending.pop(rid, None) is not None
+        transfers = self._pending.pop(rid, None)
+        if transfers is None:
+            return False
+        self._release_reading(_mamba_keys(transfers))
+        return True
+
+    def _release_reading(self, keys: list[str]) -> None:
+        with self._reading_lock:
+            self._reading.subtract(keys)
+            for key in keys:
+                if self._reading[key] <= 0:
+                    del self._reading[key]
+
+    def batch_remove_pool_keys(
+        self, pool_name: PoolName, page_keys: list[str]
+    ) -> list[int] | None:
+        """The remover's storage: defers the keys a queued or running load will
+        read as leased (-706), and removes the rest from the store."""
+        with self._reading_lock:
+            reading = {key for key in page_keys if key in self._reading}
+        removable = [key for key in page_keys if key not in reading]
+        codes = (
+            self.storage.batch_remove_pool_keys(pool_name, removable)
+            if removable
+            else []
+        )
+        if codes is None:
+            return None
+        # The store answers per object, the same number for every page key.
+        per_key = len(codes) // len(removable) if removable else 1
+        out, done = [], iter(codes)
+        for key in page_keys:
+            if key in reading:
+                out.extend([-706] * per_key)
+            else:
+                out.extend(next(done) for _ in range(per_key))
+        return out
 
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         return self.layer_done_counter.finish(counter_index)
@@ -508,7 +567,10 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         plans = self._build_load_plans(list(pending.values()))
         ready = self.record_transfer_ready()
         counter_index = self.layer_done_counter.update_producer()
-        self._load_queue.put((counter_index, plans, ready))
+        reading = [
+            key for transfers in pending.values() for key in _mamba_keys(transfers)
+        ]
+        self._load_queue.put((counter_index, plans, ready, reading))
         self._pending = {}
         self._stats["load"] += len(pending)
         return counter_index
@@ -650,8 +712,11 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             try:
                 if task is None:
                     return
-                counter_index, plans, ready = task
-                self._run_layer_wise_batch(counter_index, plans, ready)
+                counter_index, plans, ready, reading = task
+                try:
+                    self._run_layer_wise_batch(counter_index, plans, ready)
+                finally:
+                    self._release_reading(reading)
             finally:
                 self._load_queue.task_done()
 
@@ -839,14 +904,22 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         ]
 
     def offload(
-        self, transfers: list[PoolTransfer], session_id: str | None = None
+        self,
+        transfers: list[PoolTransfer],
+        session_id: str | None = None,
+        superseded_mamba_keys: list[str] | None = None,
     ) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:
             return False
+        # Only a stored newer state supersedes the old ones.
+        if superseded_mamba_keys and not any(
+            t.name == PoolName.MAMBA for t in expanded
+        ):
+            superseded_mamba_keys = None
         self._freeze_gc_once()
         ready = self.record_transfer_ready()
-        self._offload_queue.put((expanded, ready))
+        self._offload_queue.put((expanded, ready, superseded_mamba_keys))
         return True
 
     def _take_offload_batch(self) -> tuple[list[_OffloadTask], bool]:
@@ -898,9 +971,15 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             # pool stops the rest, leaving every task in it incomplete.
             for _ in tasks:
                 self._offload_results.put(success)
+        if success:
+            for _, _, superseded_mamba_keys in tasks:
+                if superseded_mamba_keys:
+                    if self.mamba_remover is None:
+                        self.mamba_remover = MambaStateRemover(self._stats)
+                    self.mamba_remover.submit(self, superseded_mamba_keys)
 
     def _run_offload(self, tasks: list[_OffloadTask]) -> bool:
-        for _, ready in tasks:
+        for _, ready, _ in tasks:
             ready.synchronize()
         next_slot = 0
 
@@ -911,7 +990,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             return self._materialize_offload_indices(indices, slot)
 
         plans = self._build_load_plans(
-            [expanded for expanded, _ in tasks],
+            [expanded for expanded, _, _ in tasks],
             materialize_indices=materialize_indices,
         )
         # Over plans, not transfers: a plan already carries every task's keys
@@ -982,6 +1061,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
     def reset(self) -> None:
         self._pending.clear()
         self._load_queue.join()
+        with self._reading_lock:
+            self._reading.clear()
         self._offload_queue.join()
         while True:
             try:
@@ -1001,6 +1082,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             if thread.is_alive():
                 queue.put(None)
                 thread.join()
+        if self.mamba_remover is not None:
+            self.mamba_remover.close()
         if self._standalone_process_mode and self._registered:
             # StandaloneProcess deregistration is client-wide; one call tears
             # down every registered region. Keep the GPU tensors alive until
