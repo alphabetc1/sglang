@@ -1472,20 +1472,15 @@ class UMBPStore(HiCacheStorage):
     def batch_remove_pool_keys(
         self, pool_name: PoolName, page_keys: List[str]
     ) -> Optional[List[int]]:
-        # mori's batch_remove says per object whether no copy is left. One it
-        # kept, under a read lease, pinned or moving between tiers, reports
-        # Mooncake's "leased" (-706), which the caller retries once.
+        # Best effort: mori leaves a copy under a read lease or pin, or moving
+        # between tiers, to eviction and only counts what it freed, so every
+        # object reports removed and none is retried.
         if not self._supports_batch_remove:
             return None
         transfer = PoolTransfer(name=pool_name, keys=list(page_keys))
         object_keys, _ = self._get_hybrid_page_component_keys(list(page_keys), transfer)
-        gone = list(self.client.batch_remove(object_keys))
-        if len(gone) != len(object_keys):
-            raise RuntimeError(
-                f"UMBP batch_remove result-size mismatch: expected={len(object_keys)} "
-                f"actual={len(gone)}"
-            )
-        return [0 if removed else -706 for removed in gone]
+        self.client.batch_remove(object_keys)
+        return [0] * len(object_keys)
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool) -> dict:
         """Unified per-pool zero-copy I/O. Returns {pool_name: per-page bools}."""
